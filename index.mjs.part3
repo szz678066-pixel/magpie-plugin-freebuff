@@ -1,0 +1,237 @@
+                        if (d?.error) return { type: "failed", error: "FreeBuff 登录失败：" + d.error }
+                        if (!d?.pending && d?.user?.authToken) {
+                          const token = String(d.user.authToken)
+                          const probe = await fetch(API_ORIGIN + "/api/v1/me", { headers: upstreamHeaders(token), signal: AbortSignal.timeout(10000) }).catch(() => null)
+                          if (probe && probe.status === 401) return { type: "failed", error: "获取到的 token 校验失败（HTTP 401），请重试登录" }
+                          return { type: "success", key: token, metadata: { email: d.user.email ?? undefined, name: d.user.name ?? undefined } }
+                        }
+                      } else {
+                        lastErr = "HTTP " + r.status
+                      }
+                    } catch (err) {
+                      lastErr = err?.message ?? String(err)
+                    }
+                    await sleep(2500)
+                  }
+                  return { type: "failed", error: "等待登录完成超时（" + (lastErr || "5 分钟内未检测到登录") + "）。请重试或改用手动粘贴 token。" }
+                }
+                // method:"code" 回退：用户手动粘贴 token
+                const key = String(code ?? "").trim()
+                if (!key || key.length < 8) return { type: "failed", error: "缺少 auth token（登录后从 ~/.config/manicode/credentials.json 复制 authToken）" }
+                const probe = await fetch(API_ORIGIN + "/api/v1/me", { headers: upstreamHeaders(key), signal: AbortSignal.timeout(10000) }).catch(() => null)
+                if (probe && probe.status === 401) return { type: "failed", error: "token 校验失败（HTTP 401），请重新复制" }
+                return { type: "success", key }
+              },
+            }
+          },
+        },
+      ],
+
+      async usage(getAuth) {
+        try {
+          const auth = await getAuth()
+          if (!auth?.key) return { windows: [] }
+          const res = await fetch(API_ORIGIN + "/api/v1/me", { headers: upstreamHeaders(auth.key) })
+          if (!res.ok) return { error: "FreeBuff 用量查询失败（HTTP " + res.status + "）", windows: [] }
+          const me = unwrapData(await res.json().catch(() => null))
+          return {
+            plan: me?.plan ?? "Free",
+            user: me?.email ?? undefined,
+            windows: [],
+          }
+        } catch (err) {
+          return { error: "FreeBuff 用量查询失败：" + (err?.message ?? String(err)), windows: [] }
+        }
+      },
+
+      async loader(getAuth, provider) {
+        const auth = await getAuth()
+        if (!auth?.key) return undefined
+        // provider.models 是宿主归一化后的模型表（config 钩子写入或登录后 provider.models
+        // 返回）；为空才回退本地 DEFAULT_MODELS —— 回退表也要是同一种以模型 id 为键的形状
+        const models = (provider?.models && Object.keys(provider.models).length) ? provider.models : DEFAULT_MODELS
+        return {
+        baseURL: API_ORIGIN + "/v1",
+        async fetch(requestInput, init) {
+          const isRequest = requestInput && typeof requestInput === "object" && typeof requestInput.url === "string"
+          const rawUrl = typeof requestInput === "string" ? requestInput : isRequest ? requestInput.url : ""
+          let body = init?.body
+          // 宿主/SDK 有时直接把 Request 传进来（init 为空）：body 要从 Request 里取，
+          // 否则 parsedBody 是 {}，模型会被降级成默认模型、消息全丢。
+          if (body === undefined && isRequest && typeof requestInput.clone === "function") {
+            body = await requestInput.clone().text()
+          }
+          if (body && typeof body !== "string") body = await new Response(body).text()
+          let parsedBody = {}
+          try { parsedBody = body ? JSON.parse(body) : {} } catch { parsedBody = {} }
+          const upstream = pickModel(parsedBody, models)
+          const instanceId = parsedBody.__instanceId ?? (globalThis.crypto?.randomUUID?.() ?? String(Math.random()))
+          const token = auth.key
+
+          // 非 chat/completions 路径：不做 freebuff 协议包装，直接带 Bearer 透传
+          if (!rawUrl.endsWith("/chat/completions")) {
+            const headers = new Headers(init?.headers ?? (isRequest ? requestInput.headers : undefined))
+            headers.set("authorization", "Bearer " + token)
+            headers.set("user-agent", SDK_UA)
+            return fetch(requestInput, { ...init, headers })
+          }
+
+          await sleep(jitter())
+          const session = await ensureSession(token, upstream, instanceId, sessions, init?.signal)
+          const agentId = AGENT_BY_MODEL[upstream] ?? ("base2-free-" + upstream.replaceAll(/[^a-z0-9]+/gi, "-").toLowerCase())
+          const runId = await startAgentRun(token, agentId, sessions, init?.signal)
+          await sleep(CHAIN_GAP_MS)
+
+          const payload = buildUpstreamPayload({ ...parsedBody, __instanceId: session.instanceId, __runId: runId }, upstream, token)
+          const stream = parsedBody?.stream !== false
+          const controller = new AbortController()
+          const onAbort = () => controller.abort()
+          init?.signal?.addEventListener("abort", onAbort, { once: true })
+          const firstTimer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
+          let response
+          try {
+            response = await fetch(API_ORIGIN + "/api/v1/chat/completions", {
+              method: "POST",
+              headers: { ...upstreamHeaders(token), "x-freebuff-instance-id": session.instanceId },
+              body: JSON.stringify(payload),
+              signal: controller.signal,
+            })
+          } finally {
+            clearTimeout(firstTimer)
+          }
+
+          if (!response.ok) {
+            // 上游非 OK：返回带状态码的 Response（抛错会丢 410/403/429 语义）
+            const errText = await response.text().catch(() => "")
+            let parsed = null
+            try { parsed = errText ? JSON.parse(errText) : null } catch {}
+            const codes = deepFindError(parsed, ["code", "error"])
+            const status = response.status
+            init?.signal?.removeEventListener("abort", onAbort)
+            if (!init?.signal?.aborted) finishAgentRun(token, runId).catch(() => {})
+            if (codes.includes("model_unavailable") || status === 410) {
+              return new Response(JSON.stringify({ error: { message: "freebuff 模型不可用：" + upstream, code: "model_unavailable" }, upstream_status: status }), { status: status === 410 ? 410 : 503, headers: { "content-type": "application/json" } })
+            }
+            if (codes.some((c) => c === "banned" || c === "country_blocked" || c === "blocked") || status === 403) {
+              return new Response(JSON.stringify({ error: { message: "freebuff 账号被限制：" + errText.slice(0, 200), code: "blocked" } }), { status: 403, headers: { "content-type": "application/json" } })
+            }
+            if (status === 429) {
+              const retryAfter = response.headers.get("retry-after") ?? (parsed?.retryAfterMs ? String(Math.ceil(parsed.retryAfterMs / 1000)) : undefined)
+              const retryAfterMs = retryAfter ? Number(retryAfter) * 1000 : 5 * 60 * 1000
+              return new Response(JSON.stringify({ error: { message: "freebuff 429 限流，冷却 " + Math.round(retryAfterMs / 1000) + "s", code: "rate_limited" }, retryAfterMs }), { status: 429, headers: { "content-type": "application/json", ...(retryAfter ? { "retry-after": retryAfter } : {}) } })
+            }
+            return new Response(JSON.stringify({ error: { message: "freebuff 上游错误（HTTP " + status + "）：" + errText.slice(0, 200) } }), { status: status >= 500 ? status : 502, headers: { "content-type": "application/json" } })
+          }
+
+          // 流式：透传 SSE（去 mcp__ 前缀、拦 decide 签名工具），聚合收尾 FINISH
+          if (stream) {
+            const pass = new TransformStream()
+            const writer = pass.writable.getWriter()
+            const done = (async () => {
+              let sawDecide = false
+              try {
+                for await (const chunk of readSSE(response)) {
+                  const u = unwrapData(chunk)
+                  // 流式 tool_calls 的 function.name 带着上游 mcp__ 前缀，必须剥掉；
+                  // decide 签名工具调用不给客户端（成功时终结流）
+                  let swallow = false
+                  for (const choice of u?.choices ?? []) {
+                    for (const tc of choice?.delta?.tool_calls ?? []) {
+                      if (tc?.function?.name) tc.function.name = fromWireToolName(tc.function.name)
+                      if (tc?.function?.name === "decide") {
+                        swallow = true
+                        sawDecide = true
+                        if (choice.finish_reason) choice.finish_reason = "stop"
+                        if (Array.isArray(choice.delta.tool_calls)) choice.delta.tool_calls = choice.delta.tool_calls.filter((x) => x !== tc)
+                      }
+                    }
+                    if (choice?.finish_reason === "tool_calls" && sawDecide) choice.finish_reason = "stop"
+                  }
+                  if (!swallow && (u?.choices?.length || u?.usage)) {
+                    await writer.write(new TextEncoder().encode("data: " + JSON.stringify(u) + "\n\n"))
+                  }
+                }
+                await writer.write(new TextEncoder().encode("data: [DONE]\n\n"))
+              } catch (err) {
+                await writer.abort(err).catch(() => {})
+                throw err
+              } finally {
+                writer.close().catch(() => {})
+                if (!init?.signal?.aborted) finishAgentRun(token, runId, init?.signal).catch(() => {})
+                init?.signal?.removeEventListener("abort", onAbort)
+              }
+            })()
+            done.catch(() => {})
+            clearTimeout(firstTimer)
+            // 客户端断开时中止上游（监听保留到流结束）
+            const clientAbort = () => {
+              controller.abort()
+              writer.abort(new Error("客户端已断开")).catch(() => {})
+            }
+            init?.signal?.addEventListener("abort", clientAbort, { once: true })
+            return new Response(pass.readable, {
+              status: response.status,
+              headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+            })
+          }
+
+          // 非流式：聚合
+          let content = ""
+          let reasoning = ""
+          const toolCalls = new Map()
+          let usage = undefined
+          let finishReason = undefined
+          try {
+            for await (const chunk of readSSE(response)) {
+              const u = unwrapData(chunk)
+              usage = u?.usage ?? usage
+              for (const choice of u?.choices ?? []) {
+                if (choice?.delta?.content) content += choice.delta.content
+                if (choice?.delta?.reasoning_content) reasoning += choice.delta.reasoning_content
+                for (const tc of choice?.delta?.tool_calls ?? []) {
+                  if (tc?.function?.name === "decide") { finishReason = "stop"; continue }
+                  const idx = tc.index ?? 0
+                  const acc = toolCalls.get(idx) ?? { id: tc.id, type: "function", function: { name: "", arguments: "" } }
+                  if (tc.id) acc.id = tc.id
+                  // 累积阶段保留原始 wire 名（不去前缀），收尾统一去一次，避免双重剥离
+                  if (tc.function?.name) acc.function.name = tc.function.name
+                  if (tc.function?.arguments) acc.function.arguments += tc.function.arguments
+                  toolCalls.set(idx, acc)
+                }
+                if (choice?.finish_reason) finishReason = choice.finish_reason
+              }
+            }
+          } finally {
+            if (!init?.signal?.aborted) finishAgentRun(token, runId, init?.signal).catch(() => {})
+            init?.signal?.removeEventListener("abort", onAbort)
+          }
+          const message = { role: "assistant", content: content || null }
+          if (reasoning) message.reasoning_content = reasoning
+          if (toolCalls.size) message.tool_calls = [...toolCalls.values()].filter((tc) => tc.function.name !== "decide").map((tc) => ({ ...tc, function: { ...tc.function, name: fromWireToolName(tc.function.name) } }))
+          return Response.json({
+            id: "chatcmpl-freebuff-" + Date.now(),
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: upstream,
+            choices: [{ index: 0, message, finish_reason: finishReason ?? "stop" }],
+            usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+          })
+        },
+      }
+    },
+  }
+}
+}
+
+export const _internal = {
+  stableFingerprint,
+  traceSessionId,
+  normalizeMessages,
+  buildUpstreamPayload,
+  unwrapData,
+  clampEffort,
+  wireToolName,
+  fromWireToolName,
+  stripHarnessPhrases,
+  deepFindError,
+}
