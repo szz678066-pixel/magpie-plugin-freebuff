@@ -400,7 +400,7 @@ function configModels() {
       reasoning: m.reasoning === true,
       attachment: m.image === true,
       tool_call: m.tools !== false,
-      modalities: { input: { text: true, image: m.image === true }, output: { text: true } },
+      modalities: { input: m.image === true ? ["text", "image"] : ["text"], output: ["text"] },
     }
   }
   return out
